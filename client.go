@@ -798,6 +798,19 @@ func (cmd *DataCommand) Write(b []byte) (int, error) {
 	return cmd.wc.Write(b)
 }
 
+// Flush sends buffered message data without terminating the DATA command.
+// Subsequent writes continue the same dot-encoded stream. If Flush fails,
+// abort the session: Close will return the same error without sending the
+// terminator.
+func (cmd *DataCommand) Flush() error {
+	if cmd.closeErr != nil {
+		return cmd.closeErr
+	}
+
+	cmd.closeErr = cmd.client.text.W.Flush()
+	return cmd.closeErr
+}
+
 // Close implements io.Closer.
 func (cmd *DataCommand) Close() error {
 	var err error

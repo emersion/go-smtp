@@ -206,6 +206,103 @@ func (f faker) SetDeadline(time.Time) error      { return nil }
 func (f faker) SetReadDeadline(time.Time) error  { return nil }
 func (f faker) SetWriteDeadline(time.Time) error { return nil }
 
+func TestClientDataFlush(t *testing.T) {
+	var wire bytes.Buffer
+	data := startClientDataForFlushTest(t, &wire)
+
+	if _, err := io.WriteString(data, "line\n.leading dot\r"); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := wire.String(), "line\r\n..leading dot\r"; got != want {
+		t.Fatalf("wire after Flush = %q, want %q", got, want)
+	}
+
+	// Flushing leaves both the DATA command and the partial CRLF open.
+	if _, err := io.WriteString(data, "\nlast line"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := data.CloseWithResponse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := resp.StatusText, "stored"; got != want {
+		t.Errorf("reply = %q, want %q", got, want)
+	}
+	if err := data.Flush(); err == nil {
+		t.Error("Flush on closed DATA unexpectedly succeeded")
+	}
+	if got, want := wire.String(), "line\r\n..leading dot\r\nlast line\r\n.\r\n"; got != want {
+		t.Errorf("wire after Close = %q, want %q", got, want)
+	}
+}
+
+type dataFlushTestWriter struct {
+	bytes.Buffer
+	failWith error
+	attempts []string
+}
+
+func (w *dataFlushTestWriter) Write(p []byte) (int, error) {
+	if w.failWith != nil {
+		w.attempts = append(w.attempts, string(p))
+		return 0, w.failWith
+	}
+	return w.Buffer.Write(p)
+}
+
+func TestClientDataFlushErrorDoesNotSendTerminator(t *testing.T) {
+	wire := &dataFlushTestWriter{}
+	data := startClientDataForFlushTest(t, wire)
+	if _, err := io.WriteString(data, "message\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	wire.failWith = errors.New("transport write failed")
+
+	if err := data.Flush(); !errors.Is(err, wire.failWith) {
+		t.Fatalf("Flush error = %v, want %v", err, wire.failWith)
+	}
+	if _, err := data.CloseWithResponse(); !errors.Is(err, wire.failWith) {
+		t.Errorf("CloseWithResponse error = %v, want %v", err, wire.failWith)
+	}
+	if err := data.Flush(); !errors.Is(err, wire.failWith) {
+		t.Errorf("repeated Flush error = %v, want %v", err, wire.failWith)
+	}
+	if got, want := wire.attempts, []string{"message\r\n"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("transport write attempts = %q, want %q", got, want)
+	}
+}
+
+func startClientDataForFlushTest(t *testing.T, wire interface {
+	io.Writer
+	Reset()
+}) *DataCommand {
+	t.Helper()
+	conn := faker{struct {
+		io.Reader
+		io.Writer
+	}{
+		Reader: strings.NewReader("220 hello\r\n250 hello\r\n250 sender\r\n250 recipient\r\n354 send data\r\n250 stored\r\n"),
+		Writer: wire,
+	}}
+	client := NewClient(conn)
+	t.Cleanup(func() { _ = client.Abort() })
+	if err := client.Mail("sender@example.com", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Rcpt("recipient@example.com", nil); err != nil {
+		t.Fatal(err)
+	}
+	data, err := client.Data()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire.Reset()
+	return data
+}
+
 func TestBasic(t *testing.T) {
 	server := strings.Join(strings.Split(basicServer, "\n"), "\r\n")
 	client := strings.Join(strings.Split(basicClient, "\n"), "\r\n")
