@@ -242,12 +242,19 @@ func TestClientDataFlush(t *testing.T) {
 type dataFlushTestWriter struct {
 	bytes.Buffer
 	failWith error
+	// lostAck writes the bytes and then reports failWith, as a transport
+	// that lost the acknowledgement of a write that went out.
+	lostAck  bool
 	attempts []string
 }
 
 func (w *dataFlushTestWriter) Write(p []byte) (int, error) {
 	if w.failWith != nil {
 		w.attempts = append(w.attempts, string(p))
+		if w.lostAck {
+			n, _ := w.Buffer.Write(p)
+			return n, w.failWith
+		}
 		return 0, w.failWith
 	}
 	return w.Buffer.Write(p)
@@ -261,17 +268,86 @@ func TestClientDataFlushErrorDoesNotSendTerminator(t *testing.T) {
 	}
 	wire.failWith = errors.New("transport write failed")
 
-	if err := data.Flush(); !errors.Is(err, wire.failWith) {
-		t.Fatalf("Flush error = %v, want %v", err, wire.failWith)
+	if err := data.Flush(); !errors.Is(err, wire.failWith) || !errors.Is(err, ErrDataNotTerminated) {
+		t.Fatalf("Flush error = %v, want %v matching ErrDataNotTerminated", err, wire.failWith)
 	}
-	if _, err := data.CloseWithResponse(); !errors.Is(err, wire.failWith) {
-		t.Errorf("CloseWithResponse error = %v, want %v", err, wire.failWith)
+	if _, err := data.CloseWithResponse(); !errors.Is(err, wire.failWith) || !errors.Is(err, ErrDataNotTerminated) {
+		t.Errorf("CloseWithResponse error = %v, want %v matching ErrDataNotTerminated", err, wire.failWith)
 	}
 	if err := data.Flush(); !errors.Is(err, wire.failWith) {
 		t.Errorf("repeated Flush error = %v, want %v", err, wire.failWith)
 	}
 	if got, want := wire.attempts, []string{"message\r\n"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("transport write attempts = %q, want %q", got, want)
+	}
+}
+
+// Close sends a buffered body before the terminator. When that body write
+// fails, the terminator was never written.
+func TestClientDataCloseBodyFailureIsNotTerminated(t *testing.T) {
+	wire := &dataFlushTestWriter{}
+	data := startClientDataForFlushTest(t, wire)
+	if _, err := io.WriteString(data, "message\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	wire.failWith = errors.New("transport write failed")
+
+	if _, err := data.CloseWithResponse(); !errors.Is(err, wire.failWith) || !errors.Is(err, ErrDataNotTerminated) {
+		t.Fatalf("CloseWithResponse error = %v, want %v matching ErrDataNotTerminated", err, wire.failWith)
+	}
+	if got, want := wire.attempts, []string{"message\r\n"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("transport write attempts = %q, want %q", got, want)
+	}
+}
+
+// After a flushed body, a terminator write that the connection did not
+// accept at all leaves the message unterminated.
+func TestClientDataCloseTerminatorNotSent(t *testing.T) {
+	wire := &dataFlushTestWriter{}
+	data := startClientDataForFlushTest(t, wire)
+	if _, err := io.WriteString(data, "message\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	wire.failWith = errors.New("transport write failed")
+
+	_, err := data.CloseWithResponse()
+	if !errors.Is(err, wire.failWith) || !errors.Is(err, ErrDataNotTerminated) {
+		t.Fatalf("CloseWithResponse error = %v, want %v matching ErrDataNotTerminated", err, wire.failWith)
+	}
+	if got, want := err.Error(), wire.failWith.Error(); got != want {
+		t.Errorf("error text = %q, want the transport's %q", got, want)
+	}
+	if got, want := wire.attempts, []string{".\r\n"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("transport write attempts = %q, want %q", got, want)
+	}
+}
+
+// A terminator write that reports an error after the bytes went out may
+// have reached the server, so it must not claim the message unterminated.
+func TestClientDataCloseLostTerminatorAckIsIndeterminate(t *testing.T) {
+	wire := &dataFlushTestWriter{}
+	data := startClientDataForFlushTest(t, wire)
+	if _, err := io.WriteString(data, "message\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	wire.failWith = errors.New("acknowledgement lost")
+	wire.lostAck = true
+
+	_, err := data.CloseWithResponse()
+	if !errors.Is(err, wire.failWith) {
+		t.Fatalf("CloseWithResponse error = %v, want %v", err, wire.failWith)
+	}
+	if errors.Is(err, ErrDataNotTerminated) {
+		t.Fatalf("CloseWithResponse error %v matches ErrDataNotTerminated after the terminator was written", err)
+	}
+	if got, want := wire.String(), "message\r\n.\r\n"; got != want {
+		t.Errorf("wire = %q, want %q", got, want)
 	}
 }
 

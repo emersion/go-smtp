@@ -45,6 +45,10 @@ type Client struct {
 	quitMode quitMode // once QUIT is unsafe, it stays unsafe
 	dataOpen bool     // DATA stream not closed yet, so QUIT would land in the message
 
+	// sent counts the bytes the connection has accepted, so a failed DATA
+	// close can tell whether any of the terminating "." left.
+	sent int64
+
 	// Time to wait for command responses (this includes 3xx reply to DATA).
 	CommandTimeout time.Duration
 	// Time to wait for responses after final dot.
@@ -168,6 +172,20 @@ func NewClientStartTLSWithName(conn net.Conn, tlsConfig *tls.Config, localName s
 // server's EHLO reply does not offer STARTTLS.
 var ErrSTARTTLSUnsupported = errors.New("smtp: server doesn't support STARTTLS")
 
+// ErrDataNotTerminated matches (errors.Is) an error from closing or flushing
+// a DATA command when none of the terminating "." reached the connection.
+// The server cannot have accepted the message, so it is safe to send again.
+// Any other error from closing DATA may follow a terminator the server
+// received.
+var ErrDataNotTerminated = errors.New("smtp: DATA terminator not sent")
+
+// dataNotTerminatedError keeps the underlying error's message and chain.
+type dataNotTerminatedError struct{ err error }
+
+func (e *dataNotTerminatedError) Error() string        { return e.err.Error() }
+func (e *dataNotTerminatedError) Unwrap() error        { return e.err }
+func (e *dataNotTerminatedError) Is(target error) bool { return target == ErrDataNotTerminated }
+
 // defaultQuitTimeout caps Quit when QuitTimeout is not set explicitly and
 // CommandTimeout is larger.
 const defaultQuitTimeout = 10 * time.Second
@@ -255,6 +273,19 @@ func NewClientLMTP(conn net.Conn) *Client {
 	return c
 }
 
+// sentCounter counts the bytes written to the connection. io.MultiWriter
+// reports the connection's own count when its write fails.
+type sentCounter struct {
+	w io.Writer
+	c *Client
+}
+
+func (s *sentCounter) Write(p []byte) (int, error) {
+	n, err := s.w.Write(p)
+	s.c.sent += int64(n)
+	return n, err
+}
+
 // setConn sets the underlying network connection for the client.
 func (c *Client) setConn(conn net.Conn) {
 	c.conn = conn
@@ -269,7 +300,7 @@ func (c *Client) setConn(conn net.Conn) {
 	}
 
 	r = io.TeeReader(r, clientDebugWriter{c})
-	w = io.MultiWriter(w, clientDebugWriter{c})
+	w = &sentCounter{w: io.MultiWriter(w, clientDebugWriter{c}), c: c}
 
 	rwc := struct {
 		io.Reader
@@ -801,13 +832,15 @@ func (cmd *DataCommand) Write(b []byte) (int, error) {
 // Flush sends buffered message data without terminating the DATA command.
 // Subsequent writes continue the same dot-encoded stream. If Flush fails,
 // abort the session: Close will return the same error without sending the
-// terminator.
+// terminator. The error matches ErrDataNotTerminated.
 func (cmd *DataCommand) Flush() error {
 	if cmd.closeErr != nil {
 		return cmd.closeErr
 	}
 
-	cmd.closeErr = cmd.client.text.W.Flush()
+	if err := cmd.client.text.W.Flush(); err != nil {
+		cmd.closeErr = &dataNotTerminatedError{err}
+	}
 	return cmd.closeErr
 }
 
@@ -895,7 +928,17 @@ func (cmd *DataCommand) close() error {
 		return cmd.closeErr
 	}
 
+	// Send the buffered body before the terminator is written, so a failure
+	// can tell whether any of the terminator left.
+	if err := cmd.client.text.W.Flush(); err != nil {
+		cmd.closeErr = &dataNotTerminatedError{err}
+		return cmd.closeErr
+	}
+	sent := cmd.client.sent
 	if err := cmd.wc.Close(); err != nil {
+		if cmd.client.sent == sent {
+			err = &dataNotTerminatedError{err}
+		}
 		cmd.closeErr = err
 		return err
 	}
