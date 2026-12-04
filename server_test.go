@@ -836,6 +836,66 @@ func TestServer_tooLongMessage(t *testing.T) {
 	}
 }
 
+// A message of exactly MaxMessageBytes must be accepted: RFC 1870 says a
+// message of the advertised SIZE should be accepted, and BDAT accepts it.
+// See https://github.com/emersion/go-smtp/issues/325
+func TestServer_dataExactlyMaxMessageBytes(t *testing.T) {
+	be, s, c, scanner := testServerAuthenticated(t)
+	defer s.Close()
+
+	s.MaxMessageBytes = 20
+
+	io.WriteString(c, "MAIL FROM:<a@example.org>\r\n")
+	scanner.Scan()
+	io.WriteString(c, "RCPT TO:<b@example.org>\r\n")
+	scanner.Scan()
+	io.WriteString(c, "DATA\r\n")
+	scanner.Scan()
+
+	// 20-byte message: "Subject: hi\r\n\r\nabc\r\n"
+	io.WriteString(c, "Subject: hi\r\n")
+	io.WriteString(c, "\r\n")
+	io.WriteString(c, "abc\r\n")
+	io.WriteString(c, ".\r\n")
+	scanner.Scan()
+	if !strings.HasPrefix(scanner.Text(), "250 ") {
+		t.Fatal("Invalid DATA response, expected 250 but got:", scanner.Text())
+	}
+
+	if len(be.messages) != 1 || len(be.anonmsgs) != 0 {
+		t.Fatal("Invalid number of sent messages:", be.messages, be.anonmsgs)
+	}
+}
+
+// A message of one byte over MaxMessageBytes must still be rejected.
+func TestServer_dataOneByteOverMaxMessageBytes(t *testing.T) {
+	be, s, c, scanner := testServerAuthenticated(t)
+	defer s.Close()
+
+	s.MaxMessageBytes = 20
+
+	io.WriteString(c, "MAIL FROM:<a@example.org>\r\n")
+	scanner.Scan()
+	io.WriteString(c, "RCPT TO:<b@example.org>\r\n")
+	scanner.Scan()
+	io.WriteString(c, "DATA\r\n")
+	scanner.Scan()
+
+	// 21-byte message: "Subject: hi\r\n\r\nabcd\r\n"
+	io.WriteString(c, "Subject: hi\r\n")
+	io.WriteString(c, "\r\n")
+	io.WriteString(c, "abcd\r\n")
+	io.WriteString(c, ".\r\n")
+	scanner.Scan()
+	if !strings.HasPrefix(scanner.Text(), "552 ") {
+		t.Fatal("Invalid DATA response, expected an error but got:", scanner.Text())
+	}
+
+	if len(be.messages) != 0 || len(be.anonmsgs) != 0 {
+		t.Fatal("Invalid number of sent messages:", be.messages, be.anonmsgs)
+	}
+}
+
 // See https://www.postfix.org/smtp-smuggling.html
 func TestServer_smtpSmuggling(t *testing.T) {
 	cases := []struct {

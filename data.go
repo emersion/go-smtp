@@ -69,13 +69,8 @@ func newDataReader(c *Conn) *dataReader {
 }
 
 func (r *dataReader) Read(b []byte) (n int, err error) {
-	if r.limited {
-		if r.n <= 0 {
-			return 0, ErrDataTooLarge
-		}
-		if int64(len(b)) > r.n {
-			b = b[0:r.n]
-		}
+	if r.limited && r.n > 0 && int64(len(b)) > r.n {
+		b = b[0:r.n]
 	}
 
 	// Code below is taken from net/textproto with only one modification to
@@ -134,6 +129,16 @@ func (r *dataReader) Read(b []byte) (n int, err error) {
 				r.state = stateCR
 			}
 		}
+		// The size limit applies to message bytes only. The terminating
+		// <CR><LF>.<CR><LF> line is not part of the message, so it must
+		// still be read once the limit is reached: enforce the limit
+		// only when a byte is about to be written to the buffer.
+		if r.limited {
+			if r.n <= 0 {
+				return n, ErrDataTooLarge
+			}
+			r.n--
+		}
 		b[n] = c
 		n++
 	}
@@ -141,8 +146,5 @@ func (r *dataReader) Read(b []byte) (n int, err error) {
 		err = io.EOF
 	}
 
-	if r.limited {
-		r.n -= int64(n)
-	}
 	return
 }
