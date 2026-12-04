@@ -330,14 +330,23 @@ func TestServerAcceptErrorHandling(t *testing.T) {
 	l.Send(temporaryError)
 	permanentError := newMockError("permanent mock error", false)
 	l.Send(permanentError)
+
+	// Wait for Serve to return the permanent error on its own before
+	// closing: Serve checks s.done before returning the error, so
+	// calling s.Close() right after Send() can win the race and make
+	// Serve return nil instead of the permanent error.
+	select {
+	case serveError := <-done:
+		if serveError != permanentError {
+			t.Fatal("Unexpected error:", serveError)
+		}
+	case <-time.After(5 * time.Second):
+		s.Close()
+		<-done
+		t.Fatal("Serve did not return the permanent error in time")
+	}
 	s.Close()
 
-	serveError := <-done
-	if serveError == nil {
-		t.Fatal("Serve had exited without an expected error")
-	} else if serveError != permanentError {
-		t.Fatal("Unexpected error:", serveError)
-	}
 	if !strings.Contains(errorLog.String(), temporaryError.String()) {
 		t.Fatal("Missing temporary error in log output:", errorLog.String())
 	}
