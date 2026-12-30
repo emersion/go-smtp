@@ -405,7 +405,6 @@ func (c *Client) Auth(a sasl.Client) error {
 			msg, err = encoding.DecodeString(msg64)
 		case 235:
 			// the last message isn't base64 because it isn't a challenge
-			msg = []byte(msg64)
 		default:
 			return toSMTPErr(&textproto.Error{Code: code, Msg: msg64})
 		}
