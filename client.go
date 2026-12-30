@@ -423,6 +423,9 @@ func (c *Client) Auth(a sasl.Client) error {
 		if resp == nil {
 			break
 		}
+		if code != 334 {
+			return errors.New("smtp: server completed exchange but SASL client returned a subsequent response")
+		}
 		resp64 = make([]byte, encoding.EncodedLen(len(resp)))
 		encoding.Encode(resp64, resp)
 		code, msg64, err = c.cmd(0, "%s", string(resp64))
