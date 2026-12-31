@@ -978,6 +978,14 @@ func (c *Conn) handleData(arg string) {
 
 	defer c.reset()
 
+	if d := c.server.DataTimeout; d != 0 {
+		if err := c.conn.SetReadDeadline(time.Now().Add(d)); err != nil {
+			c.Close()
+			return
+		}
+		defer c.conn.SetReadDeadline(time.Time{})
+	}
+
 	if c.server.LMTP {
 		c.handleDataLMTP()
 		return

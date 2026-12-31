@@ -1902,3 +1902,72 @@ func TestServerMTPRIORITY(t *testing.T) {
 		t.Fatalf("MTPriority: want %d, got %d", expectedPriority, *opts.MTPriority)
 	}
 }
+
+func TestServer_DataTimeout(t *testing.T) {
+	const short = 200 * time.Millisecond
+	for _, protocol := range []string{"SMTP", "LMTP"} {
+		for _, tc := range []struct {
+			name        string
+			read, data  time.Duration
+			wantTimeout bool
+		}{
+			{"longer", short, 3 * time.Second, false},
+			{"inherit", short, 0, true},
+			{"shorter", 3 * time.Second, short, true},
+			{"clear", 0, short, false},
+		} {
+			t.Run(protocol+"/"+tc.name, func(t *testing.T) {
+				result := make(chan error, 1)
+				_, s, c, scanner := testServer(t, func(s *smtp.Server) {
+					s.LMTP = protocol == "LMTP"
+					s.ReadTimeout = tc.read
+					s.DataTimeout = tc.data
+					be := s.Backend.(*backend)
+					be.implementLMTPData = s.LMTP
+					be.dataErrors = result
+				})
+				defer s.Close()
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(4 * time.Second))
+				expect := func(code string) {
+					t.Helper()
+					if !scanner.Scan() || !strings.HasPrefix(scanner.Text(), code+" ") {
+						t.Fatalf("expected %s, got %q (%v)", code, scanner.Text(), scanner.Err())
+					}
+				}
+				expect("220")
+				if s.LMTP {
+					sendLHLO(t, scanner, c)
+				} else {
+					io.WriteString(c, "HELO localhost\r\n")
+					expect("250")
+				}
+				io.WriteString(c, "MAIL FROM:<a@example.org>\r\nRCPT TO:<b@example.org>\r\nDATA\r\n")
+				expect("250")
+				expect("250")
+				expect("354")
+				if tc.wantTimeout {
+					select {
+					case err := <-result:
+						if e, ok := err.(net.Error); !ok || !e.Timeout() {
+							t.Fatalf("expected DATA timeout, got %v", err)
+						}
+					case <-time.After(2 * time.Second):
+						t.Fatal("DATA did not time out")
+					}
+					return
+				}
+				if tc.read != 0 {
+					time.Sleep(2 * short)
+				}
+				io.WriteString(c, "hello\r\n.\r\n")
+				expect("250")
+				if tc.read == 0 {
+					time.Sleep(2 * short)
+				}
+				io.WriteString(c, "NOOP\r\n")
+				expect("250")
+			})
+		}
+	}
+}
