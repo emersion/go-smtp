@@ -1902,3 +1902,44 @@ func TestServerMTPRIORITY(t *testing.T) {
 		t.Fatalf("MTPriority: want %d, got %d", expectedPriority, *opts.MTPriority)
 	}
 }
+
+func TestServer_dataCR(t *testing.T) {
+	for _, tc := range []struct {
+		sent     string
+		received string
+	}{
+		{"hi\r\r\n.\r\n", "hi\r\r\n"},
+		{"hi\r\r\n..x\r\n.\r\n", "hi\r\r\n.x\r\n"},
+		{".\rx\r\n.\r\n", "\rx\r\n"},
+		{".\r\r\n.\r\n", "\r\r\n"},
+	} {
+		be, s, c, scanner, _ := testServerEhlo(t, authDisabled)
+		c.SetDeadline(time.Now().Add(5 * time.Second))
+
+		for _, cmd := range []string{
+			"MAIL FROM:<a@example.com>\r\n",
+			"RCPT TO:<b@example.com>\r\n",
+			"DATA\r\n",
+		} {
+			io.WriteString(c, cmd)
+			if !scanner.Scan() {
+				t.Fatalf("no response to %q: %v", cmd, scanner.Err())
+			}
+		}
+		io.WriteString(c, tc.sent)
+		if !scanner.Scan() {
+			t.Fatalf("no response after DATA %q: %v", tc.sent, scanner.Err())
+		}
+		if !strings.HasPrefix(scanner.Text(), "250 ") {
+			t.Fatalf("unexpected response after DATA %q: %q", tc.sent, scanner.Text())
+		}
+		if len(be.anonmsgs) != 1 {
+			t.Fatalf("expected 1 message for %q, got %d", tc.sent, len(be.anonmsgs))
+		}
+		if got := string(be.anonmsgs[0].Data); got != tc.received {
+			t.Errorf("DATA %q: got %q, want %q", tc.sent, got, tc.received)
+		}
+		c.Close()
+		s.Close()
+	}
+}
