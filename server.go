@@ -41,6 +41,10 @@ type Server struct {
 	ReadTimeout       time.Duration
 	WriteTimeout      time.Duration
 
+	// DataTimeout is the time allowed to read the entire message after
+	// the 354 response to DATA. If zero, the ReadTimeout deadline still applies.
+	DataTimeout time.Duration
+
 	// Advertise SMTPUTF8 (RFC 6531) capability.
 	// Should be used only if backend supports it.
 	EnableSMTPUTF8 bool

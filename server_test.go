@@ -1902,3 +1902,127 @@ func TestServerMTPRIORITY(t *testing.T) {
 		t.Fatalf("MTPriority: want %d, got %d", expectedPriority, *opts.MTPriority)
 	}
 }
+
+type dataTimeoutListener struct {
+	*failingListener
+	conn net.Conn
+}
+
+func (l *dataTimeoutListener) Accept() (net.Conn, error) {
+	if l.conn == nil {
+		return nil, io.EOF
+	}
+	c := l.conn
+	l.conn = nil
+	return c, nil
+}
+
+type dataTimeoutConn struct {
+	net.Conn
+	deadline time.Time
+	reads    chan time.Time
+	done     chan struct{}
+}
+
+func (c *dataTimeoutConn) SetReadDeadline(d time.Time) error {
+	c.deadline = d
+	return nil
+}
+
+func (c *dataTimeoutConn) Read(p []byte) (int, error) {
+	select {
+	case c.reads <- c.deadline:
+		return c.Conn.Read(p)
+	case <-c.done:
+		return 0, io.EOF
+	}
+}
+
+func TestServer_DataTimeout(t *testing.T) {
+	for _, protocol := range []string{"SMTP", "LMTP"} {
+		for _, tc := range []struct {
+			name        string
+			read, data  time.Duration
+			wantTimeout bool
+		}{
+			{"longer", time.Minute, time.Hour, false},
+			{"inherit", time.Minute, 0, true},
+			{"shorter", time.Hour, time.Minute, true},
+			{"clear", 0, time.Minute, false},
+		} {
+			t.Run(protocol+"/"+tc.name, func(t *testing.T) {
+				be := &backend{implementLMTPData: protocol == "LMTP", dataErrors: make(chan error, 1)}
+				s := smtp.NewServer(be)
+				s.LMTP = be.implementLMTPData
+				s.ReadTimeout, s.DataTimeout = tc.read, tc.data
+				server, c := net.Pipe()
+				conn := &dataTimeoutConn{Conn: server, reads: make(chan time.Time), done: make(chan struct{})}
+				defer close(conn.done)
+				if err := s.Serve(&dataTimeoutListener{newFailingListener(), conn}); err != io.EOF {
+					t.Fatal(err)
+				}
+				defer s.Close()
+				defer c.Close()
+				scanner := bufio.NewScanner(c)
+				expect := func(code string) {
+					t.Helper()
+					if !scanner.Scan() || !strings.HasPrefix(scanner.Text(), code+" ") {
+						t.Fatalf("expected %s, got %q (%v)", code, scanner.Text(), scanner.Err())
+					}
+				}
+				checkDeadline := func(start, got time.Time, timeout time.Duration) {
+					t.Helper()
+					if timeout == 0 {
+						if !got.IsZero() {
+							t.Fatalf("unexpected read deadline %v", got)
+						}
+					} else if got.Before(start.Add(timeout)) || got.After(time.Now().Add(timeout)) {
+						t.Fatalf("read deadline %v, want a timeout of %v", got, timeout)
+					}
+				}
+				expect("220")
+				<-conn.reads
+				if s.LMTP {
+					sendLHLO(t, scanner, c)
+				} else {
+					io.WriteString(c, "HELO localhost\r\n")
+					expect("250")
+				}
+				<-conn.reads
+				start := time.Now()
+				io.WriteString(c, "MAIL FROM:<a@example.org>\r\nRCPT TO:<b@example.org>\r\n")
+				expect("250")
+				expect("250")
+				command := <-conn.reads
+				checkDeadline(start, command, tc.read)
+				start = time.Now()
+				io.WriteString(c, "DATA\r\n")
+				expect("354")
+				got := <-conn.reads
+				if tc.data == 0 {
+					if !got.Equal(command) {
+						t.Fatalf("DATA deadline %v, want command deadline %v", got, command)
+					}
+				} else {
+					checkDeadline(start, got, tc.data)
+				}
+				if tc.wantTimeout {
+					if err := server.SetReadDeadline(time.Unix(1, 0)); err != nil {
+						t.Fatal(err)
+					}
+					err := <-be.dataErrors
+					if e, ok := err.(net.Error); !ok || !e.Timeout() {
+						t.Fatalf("expected DATA timeout, got %v", err)
+					}
+					return
+				}
+				start = time.Now()
+				io.WriteString(c, "hello\r\n.\r\n")
+				expect("250")
+				checkDeadline(start, <-conn.reads, tc.read)
+				io.WriteString(c, "NOOP\r\n")
+				expect("250")
+			})
+		}
+	}
+}
