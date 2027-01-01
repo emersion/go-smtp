@@ -122,13 +122,19 @@ func (r *dataReader) Read(b []byte) (n int, err error) {
 				r.state = stateEOF
 				continue
 			}
-			r.state = stateData
+				// Not part of .\r\n: the dot was a leading dot, so emit the
+				// saved \r and re-examine c in stateCR.
+				r.r.UnreadByte()
+				c = '\r'
+				r.state = stateCR
 		case stateCR:
 			if c == '\n' {
 				r.state = stateBeginLine
 				break
 			}
-			r.state = stateData
+				if c != '\r' {
+					r.state = stateData
+				}
 		case stateData:
 			if c == '\r' {
 				r.state = stateCR
